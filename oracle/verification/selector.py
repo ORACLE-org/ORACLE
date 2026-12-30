@@ -1,9 +1,13 @@
-"""Adaptive verification (paper Sec. 4.2.1, Eq. 2).
+"""Choosing among task-specific verifiers.
 
-A task-type prototype ``mu_v`` is the mean embedding of a few exemplar requests
-known to need verifier ``v``.  A new program is matched to the nearest
-prototype and bound to that verifier for life.  Adding a verifier means adding
-exemplars, not training anything.
+The default feedback source is the task-agnostic two-level verifier
+(:mod:`oracle.verification.twolevel`), which needs no choice per program.  When
+you do have a checker per kind of task (a test suite for code, a state check
+for a booking), a :class:`VerifierSelector` picks one at the program's first
+request.  :class:`PrototypeVerifierSelector` does it from a few example
+requests per verifier: a prototype is the mean embedding of the examples and a
+new program takes the verifier of the nearest prototype.  The class it finds
+also serves as the program's task type unless the router is given a task typer.
 """
 from __future__ import annotations
 
@@ -26,7 +30,7 @@ class VerifierSelector(ABC):
 
 
 class FixedVerifierSelector(VerifierSelector):
-    """Everyone gets the same verifier (the single-verifier baseline)."""
+    """Everyone gets the same verifier (the router's default; e.g. one two-level verifier for all programs)."""
 
     def __init__(self, verifier: str, task_type: Optional[str] = None) -> None:
         self.verifier, self.task_type = verifier, task_type or verifier
@@ -53,7 +57,7 @@ class RuleVerifierSelector(VerifierSelector):
 
 
 class PrototypeVerifierSelector(VerifierSelector):
-    """Nearest-prototype selector over exemplar requests (Eq. 2).
+    """Nearest-prototype selector over exemplar requests.
 
     Args:
         exemplars: ``{task_type: [example request, ...]}``.

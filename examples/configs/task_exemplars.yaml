@@ -1,0 +1,24 @@
+# Exemplar requests per task type, for nearest-prototype task typing:
+#   oracle serve ... --task-exemplars examples/configs/task_exemplars.yaml
+#   router: {task_type_exemplars: examples/configs/task_exemplars.yaml}       (or the mapping inline)
+# The prototype of a type is the mean embedding of its exemplars; a program gets the type whose
+# prototype is nearest to its first request. Write the exemplars the way your agents' first
+# requests read. A handful per type is enough, and a new type needs only its exemplars.
+data_analytics:
+  - "Using the SQLite database whose schema is given below, write a SQL query that answers: how many customers placed more than three orders in 2024?"
+  - "Database schema: tables schools, students, enrollments. Question: which school has the highest average math score? Return the SQL query."
+  - "Given the tables player, team and match, write one SQLite query that lists the five players with the most goals in the 2015 season."
+  - "Answer the question with a SQL query over the provided database: what is the total revenue per product category, in descending order?"
+  - "You may run SQL against the database to inspect it. Find the percentage of loans that were approved in each district."
+software_engineering:
+  - "You are given a Python repository and a GitHub issue. Fix the bug described in the issue so that the failing tests pass, then submit your patch."
+  - "Issue: the serializer raises a TypeError when a field is None. Locate the cause in the code base, change the source files and make the test suite pass."
+  - "Resolve the following pull-request issue in the repository checked out at /testbed. Edit the code, do not change the tests, and submit a diff."
+  - "The function that parses dates returns the wrong timezone for naive inputs. Find it in the repository, fix it and add the regression fix as a patch."
+  - "Consider the bug report below for the open-source library in the working directory. Implement the fix in the source code and submit the final patch."
+terminal:
+  - "You are in a Linux terminal. Set up a cron job that compresses the log directory every night and verify that it is registered."
+  - "Using only shell commands, build the C project in /app from source, fix the compilation errors and run the binary to produce output.txt."
+  - "In this container, configure an nginx server that serves the files in /srv/site on port 8080 and confirm it with curl."
+  - "Recover the corrupted git repository in the current directory so that git log works again, and write the last commit hash to answer.txt."
+  - "Install the required packages, train the small model with the provided script from the command line and save the checkpoint under /app/out."

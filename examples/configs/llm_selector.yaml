@@ -1,0 +1,43 @@
+# An LLM picks the model, and ORACLE learns per task type when to follow it.
+#
+# The selector LLM is asked once per program and gets no feedback in its prompt (it is frozen). The `gate` selector keeps
+# one learned state per task type on top of it: where the LLM's picks pay it follows them, where one model does better
+# under the cost weight it forces that model. See docs/routing.md, "A frozen selector as the advisor".
+models:
+  - name: qwen3.6-27b
+    url: http://localhost:8001/v1
+    served_name: Qwen/Qwen3.6-27B-FP8
+    price_in: 0.32
+    price_out: 3.20
+  - name: qwen3.5-9b
+    url: http://localhost:8002/v1
+    served_name: Qwen/Qwen3.5-9B
+    price_in: 0.10
+    price_out: 0.15
+
+router:
+  selector: gate
+  selector_kwargs:
+    mode: context               # context (default): the LLM's pick or score is the context of a per-model reward model
+                                # choices: a bandit over {follow, force <model>}
+    advisor: llm                # any registered selector that does not learn: llm | routellm | callable | ...
+    url: http://localhost:8004/v1          # the selector LLM (OpenAI-compatible)
+    model: selector-llm                    # its served name
+    descriptions:
+      qwen3.6-27b: "27B model, $0.32 / $3.20 per 1M input / output tokens"
+      qwen3.5-9b: "9B model, $0.10 / $0.15 per 1M input / output tokens"
+    objective: "maximise score minus 0.1 x cost_usd."
+  task_adaptive: true           # one gate per task type; false = one shared gate (the task-blind baseline)
+  task_type_exemplars: task_exemplars.yaml
+  cold_start: 3
+  reward_alpha: 0.1
+  reward_cost_ref: 0.05
+
+verification:
+  verifiers:
+    - name: two_level
+      type: two_level
+      options: {url: http://localhost:8003/v1, model: judge, time_limit_s: 900}
+
+scheduler:
+  enabled: false

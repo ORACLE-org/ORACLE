@@ -44,10 +44,10 @@ function rows(id,head,body){$(id).innerHTML='<tr>'+head.map(h=>`<th>${h}</th>`).
 async function tick(){
   let s;try{s=await (await fetch('/state')).json()}catch(e){$('#ts').textContent='server unreachable';return}
   const r=s.router,sc=s.scheduler,fb=r.feedback;
-  $('#sub').textContent=(r.selector.name||'router')+(sc?' + DISC':' (router only)');
+  $('#sub').textContent=(r.selector.name||'router')+(r.task_adaptive?' + task-adaptive':'')+(sc?' + DISC':' (router only)');
   $('#ts').textContent='updated '+new Date(s.t*1000).toLocaleTimeString();
   const acc=fb.recent_accuracy||{};
-  $('#tiles').innerHTML=tile('active programs',r.active)+tile('verified',fb.completed)+tile('verifying',fb.pending)+tile('failed verifications',fb.failed)+(sc?tile('dispatched',sc.dispatched)+tile('diverted',sc.diverted):'');
+  $('#tiles').innerHTML=tile('active programs',r.active)+tile('verified',fb.completed)+tile('verifying',fb.pending)+tile('failed verifications',fb.failed)+(r.task_adaptive?tile('task types',Object.keys((r.task_typer||{}).task_types||{}).length):'')+(sc?tile('dispatched',sc.dispatched)+tile('diverted',sc.diverted):'');
   const pulls=(r.selector.pulls)||{};
   rows('#models',['model','active','selected','recent accuracy'],r.models.map(m=>`<tr><td>${esc(m)}</td><td>${r.active_per_model[m]||0}</td><td>${pulls[m]??'–'}</td><td>${acc[m]!=null?(acc[m]*100).toFixed(1)+'%':'–'}</td></tr>`));
   if(sc){rows('#backends',['backend','admitted','queued','pending','reserved / budget','free slots','ĉ (tokens)','d̂ (s)','wait forecast','measured KV'],Object.entries(sc.backends).map(([n,b])=>{const l=b.ledger,p=l.budget_tokens?Math.min(100,100*l.reserved_tokens/l.budget_tokens):0;return `<tr><td>${esc(n)}</td><td>${l.admitted}</td><td>${b.queued}</td><td>${b.pending}</td><td><div class="bar"><i style="width:${p}%"></i></div><span class="tag">${l.reserved_tokens.toLocaleString()} / ${l.budget_tokens.toLocaleString()}</span></td><td>${l.free_slots}</td><td>${fmt(l.c_hat,0)}</td><td>${fmt(l.d_hat,1)}</td><td>${fmt(b.wait_forecast_s,1)} s</td><td>${l.measured_usage==null?'–':(l.measured_usage*100).toFixed(0)+'%'}</td></tr>`}))}

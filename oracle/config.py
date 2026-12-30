@@ -43,8 +43,29 @@ class RouterConfig:
     """``false`` = scheduling only: the ``fixed`` selector (first model, or the client's ``force_model``), no learning."""
     selector: str = "linucb"
     selector_kwargs: Dict[str, Any] = field(default_factory=dict)
-    features: str = "hashing"
-    """``hashing`` | ``embedding`` (uses the verification embedder) | ``task_type``."""
+    task_adaptive: bool = True
+    """Task-adaptive policy learning: one policy state of the selector per task type (applies to selectors that learn)."""
+    task_types: str = "auto"
+    """How task types are assigned: ``prototypes`` (nearest prototype of ``task_type_exemplars``, the
+    paper's rule) | ``online`` (formed online from the request embedding, no exemplars) | ``metadata``
+    (``program_metadata[task_type_key]``) | ``single`` | ``auto`` (``prototypes`` when exemplars are
+    given, else the task types of the configured verifiers when a verifier is chosen per program,
+    else ``online``)."""
+    task_type_exemplars: Optional[Any] = None
+    """``{task type: [exemplar request, ...]}``, or the path of a JSON / YAML file that holds that mapping."""
+    task_type_min_sim: Optional[float] = None
+    """With ``prototypes``: a request whose best similarity is below this gets the type ``unknown``."""
+    task_type_key: Optional[str] = None
+    task_type_tau: float = 0.0
+    """Similarity an online request needs to join an existing type; higher = more, narrower types."""
+    cold_start: int = 3
+    """Tries per model before a new policy state decides for itself."""
+    embedder: Optional[str] = None
+    """Embedder for online task types and ``embedding`` features: ``hashing`` | ``st:<sentence-transformers model>`` |
+    ``openai:<model>`` (+ ``embedder_url``).  Defaults to ``verification.embedder``."""
+    embedder_url: Optional[str] = None
+    features: str = "auto"
+    """``auto`` (``bias`` under task-adaptive learning, else ``hashing``) | ``bias`` | ``hashing`` | ``embedding`` | ``task_type`` | ``hashing+task_type``."""
     feature_dim: int = 64
     reward_alpha: float = 0.0
     reward_cost_ref: float = 1.0
@@ -55,9 +76,10 @@ class RouterConfig:
 class VerifierConfig:
     name: str
     type: str = "reported"
-    """``reported`` | ``command`` | ``http`` | ``llm_judge`` | ``python`` (``target``: ``module:function``)."""
+    """``two_level`` (runtime rule + graded LLM judge; ``options``: ``url``, ``model``, ...) | ``reported`` |
+    ``command`` | ``http`` | ``graded_judge`` | ``llm_judge`` | ``python`` (``target``: ``module:function``)."""
     exemplars: List[str] = field(default_factory=list)
-    """Example initial requests of the tasks this verifier should score (for adaptive verification)."""
+    """Example initial requests of the tasks this verifier should score (to choose among several task-specific verifiers)."""
     task_type: Optional[str] = None
     options: Dict[str, Any] = field(default_factory=dict)
 
@@ -98,6 +120,8 @@ class ServerConfig:
     done_key: str = "program_done"
     """Request field (top level or in ``extra_body``) that marks the program's last request."""
     request_timeout_s: float = 900.0
+    capture_evidence: bool = True
+    """Keep each program's latest transcript and response as evidence for verifiers that judge the run (the two-level verifier)."""
     ui: bool = True
     log_level: str = "info"
 
@@ -139,7 +163,13 @@ class OracleConfig:
 
         with open(path) as f:
             text = os.path.expandvars(f.read())  # ${API_KEY} etc.
-        return OracleConfig.from_dict(yaml.safe_load(text) or {})
+        cfg = OracleConfig.from_dict(yaml.safe_load(text) or {})
+        ex = cfg.router.task_type_exemplars
+        if isinstance(ex, str) and not os.path.isabs(ex) and not os.path.exists(ex):  # a file named relative to the config
+            beside = os.path.join(os.path.dirname(os.path.abspath(path)), ex)
+            if os.path.exists(beside):
+                cfg.router.task_type_exemplars = beside
+        return cfg
 
     def to_dict(self) -> Dict[str, Any]:
         return asdict(self)
@@ -169,11 +199,19 @@ def _import_target(target: str):
 
 def build_verifiers(cfg: VerificationConfig):
     from .verification import base as vb
+    from .verification import twolevel as tl
 
     out = {}
     for v in cfg.verifiers:
         o = dict(v.options)
-        if v.type == "reported":
+        if v.type == "two_level":
+            try:
+                out[v.name] = tl.TwoLevelVerifier.with_llm_judge(name=v.name, **o)
+            except TypeError as e:
+                raise ValueError(f"verifier {v.name!r} (two_level): {e}; options need the judge's `url` and `model`") from None
+        elif v.type == "graded_judge":
+            out[v.name] = tl.GradedLLMJudge(name=v.name, **o)
+        elif v.type == "reported":
             out[v.name] = vb.ReportedVerifier(v.name, **o)
         elif v.type == "command":
             out[v.name] = vb.CommandVerifier(v.name, **o)
@@ -189,11 +227,13 @@ def build_verifiers(cfg: VerificationConfig):
     return out
 
 
-def build_embedder(cfg: VerificationConfig):
+def build_embedder(cfg: VerificationConfig, spec: Optional[str] = None, url: Optional[str] = None):
+    """The embedder named by ``spec`` (default: ``verification.embedder``)."""
     from .verification.embeddings import make_embedder
 
-    kw = {"url": cfg.embedder_url} if cfg.embedder.startswith("openai:") else {}
-    return make_embedder(cfg.embedder, **kw)
+    spec = spec or cfg.embedder
+    kw = {"url": url or cfg.embedder_url} if spec.startswith("openai:") else {}
+    return make_embedder(spec, **kw)
 
 
 def build_verifier_selector(cfg: VerificationConfig, embedder=None):
@@ -215,29 +255,55 @@ def build_verifier_selector(cfg: VerificationConfig, embedder=None):
 
 
 def build_router(cfg: OracleConfig):
-    from .routing.features import ConcatFeatures, EmbeddingFeatures, HashingFeatures, TaskTypeFeatures
+    from .routing.features import BiasFeatures, ConcatFeatures, EmbeddingFeatures, HashingFeatures, TaskTypeFeatures
+    from .routing.registry import available_selectors
     from .routing.reward import Reward
     from .routing.router import Router
+    from .routing.task_types import MetadataTaskTyper, OnlineTaskTyper, PrototypeTaskTyper, SingleTaskType, load_exemplars
+    from .verification.selector import FixedVerifierSelector
 
+    r = cfg.router
     names = [m.name for m in cfg.models]
-    embedder = build_embedder(cfg.verification)
-    vsel = build_verifier_selector(cfg.verification, embedder)
-    task_types = [(v.task_type or v.name) for v in cfg.verification.verifiers]
-    if cfg.router.features == "hashing":
-        feats = HashingFeatures(cfg.router.feature_dim)
-    elif cfg.router.features == "embedding":
-        feats = EmbeddingFeatures(embedder, dim=cfg.router.feature_dim)
-    elif cfg.router.features == "task_type":
-        feats = TaskTypeFeatures(task_types)
-    elif cfg.router.features == "hashing+task_type":
-        feats = ConcatFeatures(HashingFeatures(cfg.router.feature_dim), TaskTypeFeatures(task_types))
-    else:
-        raise ValueError(f"unknown features {cfg.router.features!r}")
-    selector, skw = cfg.router.selector, dict(cfg.router.selector_kwargs)
-    if not cfg.router.enabled:  # scheduling only: every program goes to the first (or the forced) model, nothing learns
+    v_embedder = build_embedder(cfg.verification)
+    embedder = build_embedder(cfg.verification, r.embedder, r.embedder_url) if r.embedder else v_embedder
+    vsel = build_verifier_selector(cfg.verification, v_embedder)
+    selector, skw = r.selector, dict(r.selector_kwargs)
+    if not r.enabled:  # scheduling only: every program goes to the first (or the forced) model, nothing learns
         selector, skw = "fixed", {}
     if selector == "acrouter":
         skw.setdefault("embedder", embedder)
+    adaptive = bool(r.task_adaptive) and bool(getattr(available_selectors().get(selector), "learns", True))
+    if r.task_types == "prototypes" and not r.task_type_exemplars:
+        raise ValueError("router.task_types: prototypes needs router.task_type_exemplars ({task type: [request, ...]} or a file)")
+    if not adaptive:
+        typer = None  # task-blind: a single type
+    elif r.task_types == "prototypes" or (r.task_types == "auto" and r.task_type_exemplars):
+        typer = PrototypeTaskTyper(load_exemplars(r.task_type_exemplars), embedder, min_sim=r.task_type_min_sim)
+    elif r.task_types == "auto" and not isinstance(vsel, FixedVerifierSelector):
+        typer = None  # the router's default: the verifier selector's task types
+    elif r.task_types in ("auto", "online"):
+        typer = OnlineTaskTyper(embedder, tau=r.task_type_tau)
+    elif r.task_types == "metadata":
+        typer = MetadataTaskTyper(r.task_type_key or "task_type")
+    elif r.task_types == "single":
+        typer = SingleTaskType()
+    else:
+        raise ValueError(f"unknown task_types {r.task_types!r}; expected auto, prototypes, online, metadata or single")
+    task_types = [(v.task_type or v.name) for v in cfg.verification.verifiers]
+    if r.features == "auto":
+        feats = BiasFeatures() if adaptive else HashingFeatures(r.feature_dim)
+    elif r.features == "bias":
+        feats = BiasFeatures()
+    elif r.features == "hashing":
+        feats = HashingFeatures(r.feature_dim)
+    elif r.features == "embedding":
+        feats = EmbeddingFeatures(embedder, dim=r.feature_dim)
+    elif r.features == "task_type":
+        feats = TaskTypeFeatures(task_types)
+    elif r.features == "hashing+task_type":
+        feats = ConcatFeatures(HashingFeatures(r.feature_dim), TaskTypeFeatures(task_types))
+    else:
+        raise ValueError(f"unknown features {r.features!r}")
     return Router(
         names,
         selector=selector,
@@ -245,8 +311,11 @@ def build_router(cfg: OracleConfig):
         verifiers=build_verifiers(cfg.verification),
         verifier_selector=vsel,
         features=feats,
-        reward=Reward(cfg.router.reward_alpha, cfg.router.reward_cost_ref),
-        max_verify_concurrency=cfg.router.max_verify_concurrency,
+        reward=Reward(r.reward_alpha, r.reward_cost_ref),
+        max_verify_concurrency=r.max_verify_concurrency,
+        task_adaptive=adaptive,
+        task_typer=typer,
+        cold_start=r.cold_start,
     )
 
 

@@ -110,8 +110,9 @@ class LinTS(LinUCB):
 class TypeUCB(ModelSelector):
     """UCB1 over (task type, model) cells: the non-contextual learner.
 
-    Uses ``ctx.task_type`` (set by the verifier selector) as the context; falls
-    back to a single global cell when no task type is known.
+    Uses ``ctx.task_type`` as the context; falls back to a single global cell
+    when no task type is known.  Under the router's task-adaptive layer every
+    task type has its own copy, which then holds a single cell.
 
     Args:
         delta: confidence level; width is ``sqrt(2 ln(1/delta) / n)``.

@@ -1,5 +1,10 @@
 """Feature extractors turn a program's initial request into a vector for
-contextual learners (LinUCB, LinTS).  The default needs no dependencies."""
+contextual learners (LinUCB, LinTS).
+
+With task-adaptive policy learning the task type already is the context, so
+the router's default is :class:`BiasFeatures`: each task type's policy state is
+a plain (non-contextual) learner.  Pass another extractor to give the policy
+states a context of their own."""
 from __future__ import annotations
 
 import hashlib
@@ -16,6 +21,19 @@ class FeatureExtractor(Protocol):
 
 
 _TOKEN = re.compile(r"[A-Za-z_][A-Za-z0-9_]+|\d+|[^\sA-Za-z0-9_]")
+
+
+class BiasFeatures:
+    """A constant feature (dimension 1): the learner estimates one value per model.
+
+    The router's default under task-adaptive policy learning, where every task
+    type has its own policy state.
+    """
+
+    dim = 1
+
+    def __call__(self, prompt: str, metadata: Dict[str, Any]) -> np.ndarray:
+        return np.ones(1)
 
 
 class HashingFeatures:
@@ -75,10 +93,11 @@ class EmbeddingFeatures:
 
 
 class TaskTypeFeatures:
-    """One-hot of the task type chosen by the verifier selector (plus bias).
+    """One-hot of the program's task type over a known list of types (plus bias).
 
-    Pairs well with the per-task-type ``ucb`` selector or as extra context for
-    LinUCB via :class:`ConcatFeatures`.
+    For a task-blind router that still wants the type as a feature of one shared
+    contextual learner; needs task types that are known in advance
+    (:class:`~oracle.routing.MetadataTaskTyper`, or the classes of a verifier selector).
     """
 
     def __init__(self, task_types: Sequence[str]) -> None:

@@ -4,8 +4,8 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "oracle-router"
-version = "0.1.0"
-description = "ORACLE: concurrency-aware routing and scheduling for agentic LLM programs"
+version = "0.2.0"
+description = "ORACLE: task-adaptive routing and scheduling for agentic LLM programs"
 readme = "README.md"
 license = { file = "LICENSE" }
 requires-python = ">=3.10"

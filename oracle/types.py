@@ -2,12 +2,15 @@
 
 The whole library is organised around one idea from the paper: the *program*
 (one agentic task, many LLM requests) is the unit of routing, concurrency and
-feedback.  ORACLE keeps a lookup table that binds every program to a model and
-a verifier once, at its first request:
+feedback.  ORACLE keeps a lookup table that binds every program to a task type
+and a model once, at its first request (the routing abstraction of the paper):
 
-    R = <ID, P, M, V>
+    R = <ID, P, T, M>        P_ID -> (t, m),  t in T (task types),  m in M (models)
 
-``Binding`` below is one row of that table.
+``Binding`` below is one row of that table.  The task type ``t`` names the
+policy state that chose the model and that the program's outcome updates.  The
+row also remembers which verifier scores the program, for deployments that use
+more than one.
 """
 from __future__ import annotations
 
@@ -28,7 +31,7 @@ class RoutingContext:
     features: Optional[np.ndarray] = None
     """Feature vector for contextual learners. Filled by a ``FeatureExtractor``."""
     task_type: Optional[str] = None
-    """Task type inferred by the verifier selector (e.g. ``"swe"``)."""
+    """Task type assigned at the first request; it keys the selector's policy state."""
     metadata: Dict[str, Any] = field(default_factory=dict)
     """Anything else the caller wants to pass along (user id, budget, ...)."""
 
@@ -43,13 +46,16 @@ class ProgramOutcome:
     success: Optional[float] = None
     """Score in [0, 1] if the harness already knows it. ``None`` lets the bound verifier decide."""
     payload: Dict[str, Any] = field(default_factory=dict)
-    """Whatever the verifier needs: final answer, repo path, container id, environment state, ..."""
+    """Whatever the verifier needs: final answer, repo path, container id, environment state, ...
+
+    The two-level verifier reads ``request``, ``system``, ``trajectory``, ``final`` and ``status``
+    (see :mod:`oracle.verification.twolevel`); the proxy fills them from what it forwarded."""
     wall_time_s: Optional[float] = None
 
 
 @dataclass
 class Binding:
-    """One row of the lookup table: program -> (model, verifier, backend)."""
+    """One row of the lookup table: program -> (task type, model, verifier, backend)."""
 
     program_id: str
     model: str
@@ -73,10 +79,17 @@ class Binding:
     completed_at: Optional[float] = None
     reward: Optional[float] = None
     score: Optional[float] = None
+    evidence: Dict[str, Any] = field(default_factory=dict)
+    """What the proxy saw of the program (``system``, ``trajectory``, ``final``, ``status``).
+    Copied into the outcome's payload at completion for verifiers that judge the run itself."""
 
     @property
     def backend(self) -> str:
         return self.model
+
+    @property
+    def task_type(self) -> Optional[str]:
+        return self.context.task_type if self.context else None
 
     def to_dict(self) -> Dict[str, Any]:
         return {
@@ -85,7 +98,7 @@ class Binding:
             "verifier": self.verifier,
             "proposed_model": self.proposed_model,
             "diverted": self.diverted,
-            "task_type": self.context.task_type if self.context else None,
+            "task_type": self.task_type,
             "created_at": self.created_at,
             "admitted_at": self.admitted_at,
             "admission_wait_s": round(self.admission_wait_s, 3),

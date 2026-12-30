@@ -15,6 +15,8 @@ from .registry import register_selector
 
 @register_selector("routellm")
 class RouteLLMSelector(ModelSelector):
+    learns = False
+
     def __init__(self, models: Sequence[str], router: str = "mf", threshold: float = 0.11593, strong: Optional[str] = None, weak: Optional[str] = None, **controller_kwargs) -> None:
         super().__init__(models)
         if len(self.models) != 2 and (strong is None or weak is None):

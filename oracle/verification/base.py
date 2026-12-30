@@ -35,7 +35,12 @@ class CallableVerifier(Verifier):
         self.name, self.fn = name, fn
 
     async def verify(self, outcome: ProgramOutcome) -> float:
-        r = self.fn(outcome)
+        # A sync checker may execute tests or block on I/O. Running it inline
+        # stalls every request and every other verifier on the event loop.
+        if inspect.iscoroutinefunction(self.fn):
+            r = self.fn(outcome)
+        else:
+            r = await asyncio.to_thread(self.fn, outcome)
         if inspect.isawaitable(r):
             r = await r
         return float(r)
