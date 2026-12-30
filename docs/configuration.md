@@ -19,24 +19,46 @@ router:
   enabled: true              # false = scheduling only: the fixed selector (first model or force_model), nothing learns
   selector: linucb           # see docs/routing.md
   selector_kwargs: {}        # passed to the selector's __init__
-  features: hashing          # hashing | embedding | task_type | hashing+task_type
+  task_adaptive: true        # one policy state of the selector per task type (selectors that learn)
+  task_types: auto           # prototypes | online | metadata | single | auto (prototypes if exemplars are given,
+                             # else the verifiers' task types if a verifier is chosen per program, else online)
+  task_type_exemplars: null  # {task type: [example request, ...]} or a JSON / YAML file (path relative to the
+                             # working directory or to this config): nearest-prototype task types
+  task_type_min_sim: null    # prototypes: below this similarity the type is "unknown"
+  task_type_key: null        # program_metadata key for task_types: metadata (default: task_type)
+  task_type_tau: 0.0         # online types: similarity needed to join a type; higher = more, narrower types
+  cold_start: 3              # tries per model before a new policy state decides for itself
+  embedder: null             # hashing | st:<model> | openai:<model> (+ embedder_url); default: verification.embedder
+  embedder_url: null
+  features: auto             # auto (bias if task-adaptive, else hashing) | bias | hashing | embedding | task_type | hashing+task_type
   feature_dim: 64
   reward_alpha: 0.0          # Eq. 3 cost weight
   reward_cost_ref: 1.0       # cost that counts as 1
   max_verify_concurrency: 8
 
 verification:
-  embedder: hashing          # hashing | st:<model> | openai:<model> (+ embedder_url)
+  verifiers:
+    - name: two_level
+      type: two_level        # two_level | reported | command | http | graded_judge | llm_judge | python
+      options:               # constructor arguments of the verifier class; for two_level:
+        url: http://host:8003/v1     # the judge's OpenAI-compatible base URL
+        model: judge                 # the judge's served name (the paper's judge: mistralai/Devstral-Small-2-24B-Instruct-2512)
+        api_key: EMPTY
+        time_limit_s: 900            # runtime rule: the execution budget of a program
+        max_steps: null              # runtime rule: step budget (payload.steps)
+        prefer_reported: true        # use the harness's own score when it reports one
+  # --- only when a task-specific verifier is chosen per program (see docs/verification.md) ---
+  # verifiers:
+  #   - name: patch_tests
+  #     type: command
+  #     task_type: swe       # default: name
+  #     exemplars: [...]     # example initial requests (needs >= 2 verifiers with exemplars)
+  #     options: {...}
+  embedder: hashing          # embedder for choosing among verifiers by exemplars
   embedder_url: null
   min_sim: -1.0              # below this similarity use `default`
   default: null
-  metadata_key: null         # read the task type from program_metadata[<key>] instead of embeddings
-  verifiers:
-    - name: patch_tests
-      type: command          # reported | command | http | llm_judge | python
-      task_type: swe         # default: name
-      exemplars: [...]       # example initial requests (adaptive verification needs >= 2 verifiers with exemplars)
-      options: {...}         # constructor arguments of the verifier class
+  metadata_key: null         # read the verifier's task type from program_metadata[<key>] instead of embeddings
 
 scheduler:
   enabled: true
@@ -58,9 +80,11 @@ server:
   program_id_header: X-Program-ID
   done_key: program_done
   request_timeout_s: 900
+  capture_evidence: true     # keep each program's latest transcript and response for the two-level verifier
   ui: true
   log_level: info
 ```
 
-Command-line flags override the file: `--models`, `--selector`, `--no-scheduler`, `--router none`,
-`--beta`, `--capacity-tokens`, `--host`, `--port`.
+Command-line flags override the file: `--models`, `--selector`, `--task-blind`, `--embedder`,
+`--judge model=url`, `--time-limit`, `--no-scheduler`, `--router none`, `--beta`,
+`--capacity-tokens`, `--host`, `--port`.

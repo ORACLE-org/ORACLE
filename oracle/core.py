@@ -6,10 +6,11 @@ Use the pieces you need:
 * scheduling only -> :class:`oracle.scheduling.DISC`
 * both            -> :class:`Oracle` (this module)
 
-With both, the flow per program is the paper's Fig. 3: the router binds the
-program to a model and a verifier, DISC reads the ledgers and may divert the
-program to a backend with a shorter forecast wait, the gate admits it, and on
-completion the slot is released before the verifier runs.
+With both, the flow per program is: the router assigns the program a task type
+and lets that type's policy state pick a model, DISC reads the ledgers and may
+divert the program to a backend with a shorter forecast wait, the gate admits
+it, and on completion the slot is released before the verifier runs and its
+verdict updates the policy state of the program's task type.
 """
 from __future__ import annotations
 
@@ -93,7 +94,9 @@ class Oracle:
             ev.set()
 
     async def _bind(self, program_id: str, prompt: str, metadata: Optional[Dict[str, Any]], tokens: int, disconnected: Optional[Callable[[], Awaitable[bool]]], model: Optional[str]) -> Binding:
+        started = time.perf_counter()
         ctx = self.router.context(program_id, prompt, metadata)
+        classified = time.perf_counter()
         detail: Dict[str, Any] = {}
         if model is not None:
             if model not in self.router.models:
@@ -102,6 +105,7 @@ class Oracle:
             detail = {"forced": True}
         else:
             proposed = chosen = await self.router.apropose(ctx)
+            selected = time.perf_counter()
             if self.scheduler is not None:
                 est = self.router.estimates(ctx)
                 backend, detail = self.scheduler.dispatch(self.backend_of[proposed], self._backend_estimates(est))
@@ -109,6 +113,7 @@ class Oracle:
                     chosen = self._model_on(backend, est)
         b = Binding(program_id=program_id, model=chosen, verifier=ctx.metadata["verifier"], proposed_model=proposed, diverted=chosen != proposed, context=ctx)
         ctx.metadata["dispatch"] = detail
+        ctx.metadata["timing"] = {"classification_features_s": classified - started, "model_selection_s": (selected - classified) if model is None else 0.0}
         self.router.table[program_id] = b
         if self.scheduler is not None:
             try:
@@ -149,6 +154,22 @@ class Oracle:
         b.peak_context_tokens = max(b.peak_context_tokens, ctx_len)
         if self.scheduler is not None:
             self.scheduler.update(program_id, ctx_len)
+
+    def record_exchange(self, program_id: str, messages: Optional[List[Any]] = None, final: Optional[str] = None, max_chars: int = 200_000) -> None:
+        """Keep what the proxy saw of the program as evidence for verifiers that judge the run itself.
+
+        ``messages`` is the chat transcript of the program's latest request (it
+        already contains every earlier turn) and ``final`` the text of the latest
+        response.  Only the latest of each is kept, so the memory held per active
+        program is one context window.
+        """
+        b = self.router.lookup(program_id)
+        if b is None:
+            return
+        if messages is not None:
+            b.evidence["trajectory"] = messages
+        if final is not None:
+            b.evidence["final"] = final[:max_chars]
 
     def complete(self, program_id: str, outcome: Optional[ProgramOutcome] = None, **fields) -> Optional["asyncio.Task[float]"]:
         """Program finished: release its slot now, verify and learn later."""

@@ -77,6 +77,18 @@ class ACRouterSelector(ModelSelector):
         self.llm_calls = 0
         self.llm_failures = 0
 
+    def fresh(self) -> "ACRouterSelector":
+        """A copy with an empty memory that shares the embedder (one memory per task type)."""
+        import copy
+
+        emb, self.embedder = self.embedder, None
+        try:
+            new = copy.deepcopy(self)
+        finally:
+            self.embedder = emb
+        new.embedder = emb
+        return new
+
     # --- memory -------------------------------------------------------------
     def _embed(self, ctx: RoutingContext) -> np.ndarray:
         if "acrouter_embedding" in ctx.metadata:

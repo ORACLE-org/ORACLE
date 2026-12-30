@@ -1,4 +1,5 @@
 # Swap the router backend: ACRouter's memory + orchestrator loop instead of the bandit.
+# ORACLE's layer stays the same: one ACRouter memory per task type, fed by the two-level verifier.
 models:
   - {name: strong, url: http://localhost:8001/v1, capacity_tokens: 200000}
   - {name: weak,   url: http://localhost:8002/v1, capacity_tokens: 200000}
@@ -10,9 +11,10 @@ router:
     min_sim: 0.5
     orchestrator_url: http://localhost:8003/v1     # omit to use the memory rule without an LLM
     orchestrator_model: Qwen/Qwen3.5-4B
+  embedder: st:BAAI/bge-m3                         # online task types and ACRouter's memory share it
 
 verification:
-  embedder: st:BAAI/bge-m3
   verifiers:
-    - {name: swe,  type: reported, exemplars: ["fix the failing test", "patch the bug in the module"]}
-    - {name: tau2, type: reported, exemplars: ["book a flight for the user", "change the hotel reservation"]}
+    - name: two_level
+      type: two_level
+      options: {url: http://localhost:8004/v1, model: judge}

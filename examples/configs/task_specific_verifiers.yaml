@@ -1,0 +1,37 @@
+# Task-specific verifiers instead of the LLM judge: use this when every kind of task has its
+# own checker (a test suite, a state check).  A verifier is chosen per program from a few example
+# requests, and the same classes serve as the task types of task-adaptive policy learning.
+models:
+  - {name: strong, url: http://localhost:8001/v1, capacity_tokens: 200000}
+  - {name: weak,   url: http://localhost:8002/v1, capacity_tokens: 200000}
+
+router:
+  selector: linucb
+  task_types: auto        # auto = the task types of the verifiers below
+
+verification:
+  embedder: hashing       # st:BAAI/bge-m3 separates request kinds better (pip install sentence-transformers)
+  verifiers:
+    - name: patch_tests
+      type: command
+      options: {command: "docker exec {container} bash -lc 'cd /repo && pytest -q'", timeout_s: 1800}
+      task_type: swe
+      exemplars:
+        - "Fix the failing test in src/parser.py so the suite passes."
+        - "Implement the function described in issue #42 and make the tests green."
+        - "The CLI crashes on empty input; patch it."
+    - name: state_check
+      type: http
+      options: {url: http://localhost:7000/verify}
+      task_type: booking
+      exemplars:
+        - "Book a flight from SFO to JFK next Tuesday and add a checked bag."
+        - "Change my hotel reservation to a later check-in."
+        - "Cancel order 1234 and refund the customer."
+    - name: container_tests
+      type: command
+      options: {command: "harbor verify {task_dir}"}
+      task_type: terminal
+      exemplars:
+        - "In the container, compile the project and run its benchmark."
+        - "Set up a cron job that rotates the logs."

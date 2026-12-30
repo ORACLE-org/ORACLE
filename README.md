@@ -1,6 +1,6 @@
 <h1 align="center">ORACLE</h1>
 
-<h3 align="center">Concurrency-aware routing and scheduling for agentic LLM programs.</h3>
+<h3 align="center">A concurrency-aware routing and scheduling mechanism for agentic AI.</h3>
 
 <p align="center">
 | <a href="docs/README.md"><b>Docs</b></a> | <a href="examples/"><b>Examples</b></a> | <a href="https://arxiv.org/pdf/2607.22465"><b>Paper</b></a> |
@@ -14,19 +14,39 @@
 
 ORACLE sits between agent clients and your inference backends. It decides, once per agentic
 task (a *program*: many LLM requests that share a prefix), which model runs it and when it is
-admitted to that model's GPU, then learns from what the task's own verifier says afterwards.
+admitted to that model's GPU, then learns from how the task turned out.
 
 Two pieces, use either or both:
 
 | Piece | What it does | Use alone |
 |---|---|---|
-| **Router** (`oracle.routing`, `oracle.verification`) | Binds each program to a model with a pluggable *selector*: LinUCB bandit (default), ACRouter, RouteLLM, a fixed model, or your own. Picks a type-matched verifier per program from a few example requests, runs it off the critical path, and learns from the delayed verdict. | `Router(...)` |
+| **Router** (`oracle.routing`, `oracle.verification`) | A training-free feedback loop on top of any model *selector* and verifier: LinUCB bandit (default), ACRouter, RouteLLM, a fixed model, or your own. A lookup table binds each program to a task type and a model once, and two mechanisms build on it. **Task-adaptive policy learning**: the task type is inferred from the program's first request, and the selector keeps one policy state per type. **Delayed feedback**: when a program ends its slot is released at once; a verifier scores the run off the critical path and the reward updates the policy of that task type. The default verifier has two levels: a free runtime rule, then a graded LLM judge. | `Router(...)` |
 | **DISC** (`oracle.scheduling`) | Dispatch scheduler: a KV-cache *reservation ledger* and admission gate per backend, plus a rule that moves a program to a less loaded backend only when the shorter wait is worth the accuracy. Pure Python, no serving-stack dependency. | `DISC(...)` |
 
 `Oracle` wires router and DISC together, and `oracle serve` exposes the result as an
 OpenAI-compatible proxy with a live dashboard. Clients change one thing: they send a `program_id`.
 
 <p align="center"><img alt="ORACLE overview" src="docs/fig_method_oracle.png" width="92%"></p>
+
+In the [paper](https://arxiv.org/abs/2607.22465), on a mixed stream of SWE-bench Verified, BIRD and
+Terminal-Bench 2.0 tasks, task-adaptive policy learning raises a bandit selector's accuracy by up to
+7 percentage points at matched cost. With DISC, ORACLE reaches 1.4 to 1.8 times the program
+throughput of ThunderAgent on concurrent SWE-bench Verified tasks.
+
+### How the router learns
+
+1. **Assign a task type.** The first request of a program is embedded and matched to the nearest
+   task-type *prototype*, the mean embedding of a few example requests of that type
+   (`--task-exemplars`). Nothing is trained, and a new type needs only its examples. Without
+   examples the router forms the types online from the requests it sees.
+2. **Select a model with that type's policy.** The selector holds an independent policy state
+   for every task type, so it can spend on the strong model where that pays and save where it
+   does not. A selector that learns one policy for a mixed stream has to treat all tasks alike.
+3. **Record the binding.** `program ID -> (task type, model)` goes into the lookup table, and
+   every later request of the program reuses it.
+4. **Delayed feedback.** When the program ends its slot is released at once. The verifier then
+   scores the run off the critical path, and the reward updates the policy state of the program's
+   own task type. Programs may finish and be verified in any order.
 
 ## Getting started
 
@@ -36,13 +56,17 @@ cd ORACLE
 pip install -e ".[server]"
 ```
 
-Serve two models (one per GPU) behind ORACLE:
+Serve two models (one per GPU) behind ORACLE, with a third model as the judge:
 
 ```bash
 vllm serve Qwen/Qwen3.6-27B-FP8 --port 8001
 vllm serve Qwen/Qwen3.5-9B     --port 8002
+vllm serve mistralai/Devstral-Small-2-24B-Instruct-2512 --served-model-name judge --port 8003 \
+           --tokenizer_mode mistral --config_format mistral --load_format mistral      # the paper's judge
 
-oracle serve --models qwen27b=http://localhost:8001/v1 qwen9b=http://localhost:8002/v1 --port 8300
+oracle serve --models qwen27b=http://localhost:8001/v1 qwen9b=http://localhost:8002/v1 \
+             --judge judge=http://localhost:8003/v1 --time-limit 900 \
+             --task-exemplars examples/configs/task_exemplars.yaml --port 8300
 # dashboard: http://localhost:8300/ui
 ```
 
@@ -55,31 +79,37 @@ client.chat.completions.create(model="auto", messages=messages,
                                extra_body={"program_id": task_id})          # first request binds the program
 ...
 client.chat.completions.create(model="auto", messages=messages,
-                               extra_body={"program_id": task_id, "program_done": True,
-                                           "program_success": 1.0})          # last request releases it
+                               extra_body={"program_id": task_id, "program_done": True})   # last request releases it
 ```
 
-If your harness grades tasks itself, pass `program_success`; otherwise configure verifiers
-(a test command, an HTTP service, a Python function, an LLM judge) and ORACLE scores the
-program after it finishes. The outcome can also be posted later:
-`POST /programs/{id}/complete {"success": 1.0, "cost": 0.12, "payload": {...}}`.
+That is all the harness has to do. The proxy keeps the program's transcript and final response,
+and after the last request the two-level verifier scores the run: programs that hit the time
+limit or returned nothing score 0 for free, and the judge rates the rest from 0 to 9.
 
-No GPUs at hand? `oracle demo` runs a synthetic workload through every selector.
+If your harness grades tasks itself, pass `program_success` and that score is used instead. The
+outcome can also be posted later:
+`POST /programs/{id}/complete {"success": 1.0, "cost": 0.12, "payload": {...}}`.
+Task-specific checkers (a test command, an HTTP service, a Python function) plug in as verifiers
+too, see [verification](docs/verification.md).
+
+No GPUs at hand? `oracle demo` runs a synthetic workload through several selectors, each with a
+single policy state and with task-adaptive policy learning.
 
 ## Pick the pieces you need
 
 **Routing only** (hosted APIs, no KV cache to manage):
 
 ```python
-from oracle import Router, ProgramOutcome, PrototypeVerifierSelector
+from oracle import Router, ProgramOutcome, TwoLevelVerifier
 
-router = Router(["strong", "weak"], selector="linucb",
-                verifiers={"swe": run_tests, "tau2": check_state},      # Verifier objects or plain fn(outcome) -> score
-                verifier_selector=PrototypeVerifierSelector({"swe": swe_examples, "tau2": tau2_examples}))
+router = Router(["strong", "weak"], selector="linucb",                       # task-adaptive by default
+                task_typer={"sql": sql_examples, "code": code_examples},     # a few example requests per task type
+                verifier=TwoLevelVerifier.with_llm_judge("http://localhost:8003/v1", "judge", time_limit_s=900))
 
-b = router.bind("task-17", prompt=first_user_message)      # b.model, b.verifier
+b = router.bind("task-17", prompt=first_user_message)      # b.task_type, b.model
 ...                                                       # run the agent on b.model
-router.complete("task-17", ProgramOutcome("task-17", cost=0.12, payload={...}))   # verify + learn, async
+router.complete("task-17", ProgramOutcome("task-17", cost=0.12,
+                payload={"trajectory": messages, "final": answer}))        # verify + learn, async
 ```
 
 Or `oracle serve --no-scheduler`, or `scheduler: {enabled: false}` in the config.
@@ -99,18 +129,23 @@ disc.release("task-17", peak_tokens=31_000)           # frees the reservation, l
 Or `oracle serve --router none`, or drop DISC into an existing stack:
 [ThunderAgent](docs/integrations.md#thunderagent) (`install(ta_router, disc)`),
 any OpenAI-compatible ASGI server such as SGLang or vLLM ([`DISCMiddleware`](docs/integrations.md#sglang--vllm--any-asgi-server)),
-or a [LiteLLM](docs/integrations.md#litellm) router.
+or a [LiteLLM](docs/integrations.md#litellm) router. `OutcomeReporter` posts verified task outcomes to
+[vLLM Semantic Router](docs/integrations.md#vllm-semantic-router).
 
 **Both**: `Oracle(router, disc)` or `oracle serve --config examples/configs/full.yaml`.
 
 ## Swap the router backend
 
+Task-adaptive policy learning is a layer, not a selector. It wraps whichever selector you pick:
+
 ```bash
-oracle serve ... --selector linucb      # contextual bandit (default)
-oracle serve ... --selector ucb         # UCB1 per task type
+oracle serve ... --selector linucb      # bandit (default)
+oracle serve ... --selector ucb         # UCB1
 oracle serve ... --selector acrouter    # ACRouter: task memory + orchestrator LLM
 oracle serve ... --selector routellm    # RouteLLM pre-trained router (pip install routellm)
 oracle serve ... --selector fixed       # one model
+oracle serve --config examples/configs/llm_selector.yaml   # an LLM picks; ORACLE learns per task type when to follow it
+oracle serve ... --task-blind           # any of the above with a single policy state
 ```
 
 Your own policy is a class with two methods (and an optional third that lets DISC price a diversion):
@@ -118,15 +153,20 @@ Your own policy is a class with two methods (and an optional third that lets DIS
 ```python
 from oracle import ModelSelector, register_selector
 
-@register_selector("cheapest_first")
-class CheapestFirst(ModelSelector):
+@register_selector("greedy_mean")
+class GreedyMean(ModelSelector):
+    def __init__(self, models):
+        super().__init__(models)
+        self.n, self.s = [0] * len(models), [0.0] * len(models)
     def select(self, ctx):                 # ctx.prompt, ctx.features, ctx.task_type, ctx.metadata
-        return self.models[-1]
+        return self.models[max(range(len(self.models)), key=lambda j: self.s[j] / max(self.n[j], 1))]
     def update(self, ctx, model, reward):  # delayed reward of a finished program
-        pass
+        j = self.index[model]; self.n[j] += 1; self.s[j] += reward
 ```
 
-`selector: cheapest_first` in the config, or `make_selector("cheapest_first", models)`.
+The router keeps one copy of it per task type, so the class never has to model task types itself.
+A policy that does not learn (a fixed rule, a pre-trained classifier) sets `learns = False` and
+stays a single state. `selector: greedy_mean` in the config, or `make_selector("greedy_mean", models)`.
 Packages can register selectors through the `oracle.selectors` entry point.
 
 ## Repository layout
@@ -136,11 +176,11 @@ oracle/
 ├── types.py            Binding (lookup-table row), RoutingContext, ProgramOutcome
 ├── core.py             Oracle: router + DISC
 ├── config.py           oracle.yaml <-> dataclasses, object builders
-├── routing/            ModelSelector + registry; bandit, static, acrouter, routellm; features; reward; Router
-├── verification/       the router's verifiers, embedders, verifier selection, FeedbackLoop
+├── routing/            ModelSelector + registry; bandit, static, acrouter, routellm, llm; task types; task-adaptive layer; gate over a frozen selector; reward; Router
+├── verification/       two-level verifier (runtime rule + graded judge), task-specific verifiers, embedders, FeedbackLoop
 ├── scheduling/         ReservationLedger, AdmissionGate, DispatchPolicy, DISC, capacity sources (vLLM/SGLang)
 ├── server/             FastAPI proxy, SSE pass-through, dashboard (ui/index.html)
-├── integrations/       thunderagent, fastapi middleware, litellm
+├── integrations/       thunderagent, fastapi middleware, litellm, semantic router
 └── sim.py              synthetic workload for demos and tests
 examples/               runnable scripts + YAML configs
 docs/                   architecture, routing, verification, scheduling, server API, integrations, configuration
@@ -153,7 +193,7 @@ tests/                  pytest (no GPUs, no network)
 pip install -e ".[dev]"
 ruff check .                 # lint
 pytest -q                    # unit tests (no GPUs, no network)
-oracle demo --programs 500   # synthetic end-to-end run
+oracle demo                  # synthetic end-to-end run: each selector with and without task-adaptive learning
 ```
 
 ## Contributing
@@ -171,7 +211,7 @@ If you use ORACLE, please cite the [paper](https://arxiv.org/pdf/2607.22465):
 
 ```bibtex
 @misc{raj2026oracle,
-  title         = {ORACLE: Agentic AI Orchestrator Routing Via Adaptive Verifier Calibration Feedback},
+  title         = {ORACLE: A Concurrency-Aware Routing and Scheduling Mechanism for Agentic AI},
   author        = {Ritik Raj and Souvik Kundu and Dheemanth Joshi and Tushar Krishna},
   year          = {2026},
   eprint        = {2607.22465},

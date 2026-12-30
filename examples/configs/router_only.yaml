@@ -17,12 +17,14 @@ router:
   selector: linucb
   reward_alpha: 0.2
   reward_cost_ref: 0.5
+  task_types: metadata        # the harness knows the task family and passes program_metadata: {task_type: ...}
+  task_type_key: task_type    # omit both keys to form task types online from the request text
 
 verification:
-  metadata_key: task_type     # the harness passes program_metadata: {task_type: swe|tau2}
   verifiers:
-    - {name: swe, type: reported}
-    - {name: tau2, type: reported}
+    - name: two_level
+      type: two_level
+      options: {url: https://api.example.com/v1, model: judge-model, api_key: "${API_KEY}"}
 
 scheduler:
   enabled: false

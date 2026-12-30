@@ -11,6 +11,13 @@ rest of the system only ever calls three methods (plus an optional async
 * :meth:`ModelSelector.estimate` (optional) returns the selector's current
   accuracy estimate for a model so the DISC scheduler can price a diversion.
 
+ORACLE is selector-agnostic: the router adds *task-adaptive policy learning* on
+top of whichever selector is plugged in.  It keeps one independent copy of the
+selector (one policy state) per task type, see :mod:`oracle.routing.adaptive`.
+A selector therefore never needs to model task types itself.  Set
+``learns = False`` on a policy that does not change with feedback (a fixed
+rule, a pre-trained classifier) and the router leaves it as a single state.
+
 Write a new one in a few lines::
 
     from oracle.routing import ModelSelector, register_selector
@@ -24,6 +31,7 @@ Write a new one in a few lines::
 """
 from __future__ import annotations
 
+import copy
 import math
 from abc import ABC, abstractmethod
 from typing import Any, Dict, Optional, Sequence
@@ -48,6 +56,9 @@ class ModelSelector(ABC):
     """
 
     name: str = "selector"
+    learns: bool = True
+    """Whether :meth:`update` changes later choices.  The router keeps one policy state per
+    task type for selectors that learn and a single state for those that do not."""
 
     def __init__(self, models: Sequence[str]) -> None:
         if not models:
@@ -82,6 +93,15 @@ class ModelSelector(ABC):
         policy has no estimate, in which case DISC never diverts.
         """
         return None
+
+    def fresh(self) -> "ModelSelector":
+        """A new selector with this one's configuration, used as the policy state of one task type.
+
+        The router calls it on a selector that has not been used yet.  The default
+        deep-copies ``self``; override it to share heavy read-only members (an
+        embedding model, an HTTP client) between the copies.
+        """
+        return copy.deepcopy(self)
 
     # --- optional niceties --------------------------------------------------
     def state(self) -> Dict[str, Any]:

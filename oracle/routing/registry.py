@@ -42,7 +42,7 @@ def _load_entry_points() -> None:
 
 
 def available_selectors() -> Dict[str, Type[ModelSelector]]:
-    from . import bandit, static, acrouter, routellm  # noqa: F401  (registers the built-ins)
+    from . import bandit, static, acrouter, routellm, gate, llm  # noqa: F401  (registers the built-ins)
 
     _load_entry_points()
     return dict(_REGISTRY)

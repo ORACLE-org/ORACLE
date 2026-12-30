@@ -130,15 +130,22 @@ def create_app(oracle: Oracle, models: List[ModelConfig], server: Optional[Serve
         headers = {"Authorization": f"Bearer {m.api_key}"} if m.api_key else {}
         done, success, extra_payload = f["done"], f["success"], f["payload"]
 
+        capture = server.capture_evidence
+        if capture and isinstance(payload.get("messages"), list):
+            oracle.record_exchange(pid, messages=payload["messages"])
+
         async def on_usage(pt: int, ct: int) -> None:
             cost = (pt * m.price_in + ct * m.price_out) / 1e6
             oracle.observe_request(pid, pt, ct, cost)
+
+        async def on_output(text: str) -> None:
+            oracle.record_exchange(pid, final=text)
 
         async def on_done() -> None:
             if done:
                 oracle.complete(pid, ProgramOutcome(program_id=pid, success=success, payload=dict(extra_payload)))
 
-        return await forward(request.app.state.client, m.url.rstrip("/"), path, fwd, headers, on_usage, on_done)
+        return await forward(request.app.state.client, m.url.rstrip("/"), path, fwd, headers, on_usage, on_done, on_output if capture else None)
 
     @app.post("/v1/chat/completions")
     async def chat_completions(request: Request):

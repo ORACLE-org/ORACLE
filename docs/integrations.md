@@ -60,6 +60,39 @@ await lr.acompletion(model="auto", messages=msgs, metadata={"program_id": "task-
 router.complete("task-1", ProgramOutcome("task-1", success=1.0, cost=0.12))
 ```
 
+## vLLM Semantic Router
+
+[vLLM Semantic Router](https://github.com/vllm-project/semantic-router) can learn which model suits
+a decision from outcomes posted to its management API (Router Learning). `OutcomeReporter` grades
+a finished task with an ORACLE verifier and posts that outcome. No change to the router is needed.
+
+```python
+from oracle import ProgramOutcome, TwoLevelVerifier
+from oracle.integrations.semantic_router import OutcomeReporter
+
+verifier = TwoLevelVerifier.with_llm_judge("http://localhost:8003/v1", "judge", time_limit_s=900)
+reporter = OutcomeReporter("http://localhost:8080", verifier, threshold=0.5, token=None)
+
+# replay_id: the x-vsr-replay-id response header of the task's first request
+post = await reporter.report(ProgramOutcome("task-1", payload={"request": request, "trajectory": messages, "final": answer}), replay_id, model="large")
+post.status          # posted, duplicate, no_verdict, rejected or unreachable
+```
+
+* **One outcome per finished task.** Its `Idempotency-Key` is the same for every retry, and a task
+  that is reported again is neither verified nor posted a second time.
+* **Verdict.** A score at or above `threshold` is `good_fit`, a lower one (and every run the runtime
+  rule rejects) is `underpowered`. The router counts each outcome as one whatever its `score`, so the
+  graded rating matters only through the threshold; choose it on graded runs of your own.
+  `overprovisioned` is never sent, because one run cannot show that a cheaper model would have been
+  enough, and `failed` is left to the router, which sees backend errors itself.
+* **No verdict, no post.** If the judge fails, nothing is sent.
+* **Errors.** 60 outcomes a minute are not exceeded. A 429, a 5xx or a timeout is retried under the
+  same key; a 400, 404 or 409 is not retried and is returned as `rejected`.
+
+`tools/agent_run_recordings.py` converts finished SWE-bench (mini-SWE-agent), Terminal-Bench 2.0
+(terminus-2) and BIRD runs to the router's `agent-run-recording.v1` format, so that its
+`bench/agent_run_replay` can replay them without calling a model.
+
 ## Hosted APIs (OpenAI, Anthropic-compatible gateways, ...)
 
 Routing only: point each model at the provider's OpenAI-compatible base URL with its `served_name`,

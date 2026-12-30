@@ -49,7 +49,7 @@ jobs:
           done
       - name: Example configs build
         run: |
-          for c in examples/configs/full.yaml examples/configs/router_only.yaml examples/configs/scheduler_only.yaml; do
+          for c in examples/configs/full.yaml examples/configs/router_only.yaml examples/configs/scheduler_only.yaml examples/configs/task_specific_verifiers.yaml examples/configs/llm_selector.yaml; do
             API_KEY=test python -c "import sys; from oracle.config import OracleConfig, build; build(OracleConfig.load(sys.argv[1])); print('ok', sys.argv[1])" "$c"
           done
 

@@ -1,4 +1,4 @@
-"""Text embedders used by the verifier selector (and optionally as routing features).
+"""Text embedders: for online task types, for choosing among task-specific verifiers, and optionally as routing features.
 
 All embedders return unit-norm vectors so that a dot product is a cosine similarity.
 """

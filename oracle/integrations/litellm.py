@@ -9,7 +9,7 @@ same model and verified outcomes flow back as delayed feedback::
     from oracle.routing import Router
     from oracle.integrations.litellm import OracleRoutingStrategy
 
-    router = Router(["gpt-strong", "gpt-weak"], "linucb", verifiers=...)
+    router = Router(["gpt-strong", "gpt-weak"], "linucb", verifier=...)
     lr = litellm.Router(model_list=[{"model_name": "gpt-strong", ...}, {"model_name": "gpt-weak", ...}])
     lr.set_custom_routing_strategy(OracleRoutingStrategy(router))
 

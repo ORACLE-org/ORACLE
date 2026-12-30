@@ -1,8 +1,11 @@
 """A small synthetic workload for demos, examples and tests.
 
-Task families have a hidden per-model success probability and cost, so a
-learning selector should discover that the cheap model is enough for some
-families and route the rest to the strong model.  No GPUs involved.
+Task families have a hidden per-model success probability and cost.  The strong
+model is better on every family, but what its extra cost buys differs a lot:
+on ``sql`` the upgrade is cheap and worth many points, on ``tau2`` it is
+expensive for a few.  With a cost-aware reward a selector that learns one
+policy for the whole stream has to treat all families alike, while one policy
+state per task type can spend where spending pays.  No GPUs involved.
 """
 from __future__ import annotations
 
@@ -18,8 +21,9 @@ FAMILIES: Dict[str, Dict] = {
     "swe": {"prompts": ["fix the failing test in {repo} so that pytest passes", "patch the bug in {repo}: the CLI crashes on empty input", "implement the missing function in {repo} described in the issue"], "success": {"strong": 0.62, "weak": 0.28}, "cost": {"strong": 0.14, "weak": 0.05}, "peak": 60000},
     "tau2": {"prompts": ["book a flight from {a} to {b} for next Tuesday and add a checked bag", "change my hotel reservation in {a} to a later check-in", "cancel the order and refund the customer, then confirm by email"], "success": {"strong": 0.78, "weak": 0.70}, "cost": {"strong": 0.06, "weak": 0.02}, "peak": 20000},
     "terminal": {"prompts": ["in the container, compile {repo} and run its benchmark", "set up a cron job that rotates logs in {repo}", "find and kill the process holding port 8080 in the sandbox"], "success": {"strong": 0.55, "weak": 0.40}, "cost": {"strong": 0.10, "weak": 0.04}, "peak": 40000},
+    "sql": {"prompts": ["write a SQL query that returns the top customers by revenue in the {db} database", "given the {db} schema, list the names of all members who joined after 2020 as one SQL statement", "answer with SQLite SQL: how many orders in {db} were shipped late?"], "success": {"strong": 0.57, "weak": 0.31}, "cost": {"strong": 0.009, "weak": 0.002}, "peak": 8000},
 }
-_FILL = {"repo": ["repo-a", "proj-b", "lib-c"], "a": ["SFO", "JFK", "ORD"], "b": ["LHR", "CDG", "NRT"]}
+_FILL = {"repo": ["repo-a", "proj-b", "lib-c"], "a": ["SFO", "JFK", "ORD"], "b": ["LHR", "CDG", "NRT"], "db": ["sales", "library", "airline"]}
 
 
 @dataclass
@@ -34,6 +38,7 @@ class SimResult:
     programs: int = 0
     success: float = 0.0
     cost: float = 0.0
+    reward: float = 0.0
     per_model: Dict[str, int] = field(default_factory=dict)
     diverted: int = 0
     waits: List[float] = field(default_factory=list)
@@ -42,10 +47,14 @@ class SimResult:
     def accuracy(self) -> float:
         return self.success / self.programs if self.programs else 0.0
 
+    @property
+    def mean_reward(self) -> float:
+        return self.reward / self.programs if self.programs else 0.0
+
     def summary(self) -> str:
         w = sorted(self.waits)
         p95 = w[int(0.95 * (len(w) - 1))] if w else 0.0
-        return f"programs={self.programs} accuracy={100 * self.accuracy:.1f}% cost=${self.cost:.2f} per_model={self.per_model} diverted={self.diverted} wait_p95={p95:.2f}s"
+        return f"programs={self.programs} accuracy={100 * self.accuracy:.1f}% cost=${self.cost:.2f} reward={self.mean_reward:.3f} per_model={self.per_model} diverted={self.diverted} wait_p95={p95:.2f}s"
 
 
 def make_tasks(n: int, seed: int = 0) -> List[SimTask]:
@@ -60,7 +69,7 @@ def make_tasks(n: int, seed: int = 0) -> List[SimTask]:
 
 
 def exemplars() -> Dict[str, List[str]]:
-    return {f: [p.format(repo="x", a="SFO", b="LHR") for p in d["prompts"]] for f, d in FAMILIES.items()}
+    return {f: [p.format(repo="x", a="SFO", b="LHR", db="shop") for p in d["prompts"]] for f, d in FAMILIES.items()}
 
 
 def family_of(task: SimTask) -> str:
@@ -101,7 +110,8 @@ async def run(system, tasks: List[SimTask], concurrency: int = 8, seed: int = 0,
             res.waits.append(b.admission_wait_s)
             task = system.complete(t.program_id, ProgramOutcome(program_id=t.program_id, cost=cost, success=succ, payload={"family": t.family}))
             if task is not None:
-                await task
+                r = await task
+                res.reward += r if r == r else 0.0  # a failed verification returns NaN
 
     await asyncio.gather(*(one(t) for t in tasks))
     return res

@@ -1,9 +1,11 @@
-"""Delayed feedback (paper Sec. 4.2.2).
+"""Delayed feedback.
 
 ``FeedbackLoop.submit`` is called the moment a program finishes.  It returns at
 once; a background task runs the bound verifier, turns (score, cost) into the
 reward of Eq. 3 and updates the model selector in arrival order.  Programs may
 therefore complete and be verified in a different order from their dispatch.
+Under task-adaptive policy learning the update reaches only the policy state of
+the program's own task type, which is recorded in its lookup-table row.
 """
 from __future__ import annotations
 
@@ -49,6 +51,9 @@ class FeedbackLoop:
         self._tasks: set = set()
         self._update_lock = asyncio.Lock()
         self.pending = 0
+        self.active = 0
+        self._queued: Dict[int, float] = {}
+        self._sequence = 0
         self.completed = 0
         self.failed = 0
         self.history: Deque[Dict[str, Any]] = deque(maxlen=history)
@@ -56,22 +61,32 @@ class FeedbackLoop:
     def submit(self, binding: Binding, outcome: ProgramOutcome) -> "asyncio.Task[float]":
         """Schedule verification + update.  Returns the task (await it in tests)."""
         self.pending += 1
-        t = asyncio.create_task(self._run(binding, outcome))
+        sequence = self._sequence
+        self._sequence += 1
+        submitted = time.perf_counter()
+        self._queued[sequence] = submitted
+        t = asyncio.create_task(self._run(binding, outcome, sequence, submitted))
         self._tasks.add(t)
         t.add_done_callback(self._tasks.discard)
         return t
 
-    async def _run(self, binding: Binding, outcome: ProgramOutcome) -> float:
-        t0 = time.time()
+    async def _run(self, binding: Binding, outcome: ProgramOutcome, sequence: int, submitted: float) -> float:
         try:
             async with self._sem:
-                v = self.verifiers.get(binding.verifier or "")
-                if v is None:
-                    if outcome.success is None:
-                        raise KeyError(f"no verifier {binding.verifier!r} and no reported success for {binding.program_id}")
-                    score = float(outcome.success)
-                else:
-                    score = float(await v.verify(outcome))
+                started = time.perf_counter()
+                self._queued.pop(sequence, None)
+                self.active += 1
+                try:
+                    v = self.verifiers.get(binding.verifier or "")
+                    if v is None:
+                        if outcome.success is None:
+                            raise KeyError(f"no verifier {binding.verifier!r} and no reported success for {binding.program_id}")
+                        score = float(outcome.success)
+                    else:
+                        score = float(await v.verify(outcome))
+                finally:
+                    self.active -= 1
+                verified = time.perf_counter()
             if not math.isfinite(score):
                 raise ValueError(f"verifier {binding.verifier!r} returned a non-finite score {score!r} for program {binding.program_id}")
             score = min(max(score, 0.0), 1.0)
@@ -82,11 +97,13 @@ class FeedbackLoop:
             except (TypeError, ValueError):
                 cost = None
             async with self._update_lock:  # updates are applied in arrival order
+                update_started = time.perf_counter()
                 if binding.context is not None:
                     self.selector.update(binding.context, binding.model, r)
+                updated = time.perf_counter()
             binding.score, binding.reward = score, r
             self.completed += 1
-            self.history.append({"program_id": binding.program_id, "model": binding.model, "verifier": binding.verifier, "task_type": binding.context.task_type if binding.context else None, "score": score, "cost": cost, "reward": r, "verify_s": round(time.time() - t0, 3), "t": time.time()})
+            self.history.append({"program_id": binding.program_id, "model": binding.model, "verifier": binding.verifier, "task_type": binding.context.task_type if binding.context else None, "score": score, "cost": cost, "reward": r, "verify_s": updated - submitted, "verification_queue_s": started - submitted, "verification_service_s": verified - started, "update_queue_s": update_started - verified, "feedback_update_s": updated - update_started, "t": time.time()})
             if self.on_reward is not None:
                 res = self.on_reward(binding, score, r)
                 if asyncio.iscoroutine(res):
@@ -97,6 +114,7 @@ class FeedbackLoop:
             logger.exception("verification failed for program %s", binding.program_id)
             return float("nan")
         finally:
+            self._queued.pop(sequence, None)
             self.pending -= 1
 
     async def drain(self) -> None:
@@ -110,9 +128,13 @@ class FeedbackLoop:
             per_model.setdefault(h["model"], []).append(h["score"])
         return {
             "pending": self.pending,
+            "active": self.active,
+            "queued": len(self._queued),
+            "oldest_queue_age_s": max(0.0, time.perf_counter() - min(self._queued.values())) if self._queued else 0.0,
             "completed": self.completed,
             "failed": self.failed,
             "verifiers": sorted(self.verifiers),
+            "verifier_details": {n: v.describe() for n, v in sorted(self.verifiers.items())},
             "recent_accuracy": {m: round(sum(s) / len(s), 3) for m, s in per_model.items()},
             "recent": list(self.history)[-20:],
         }

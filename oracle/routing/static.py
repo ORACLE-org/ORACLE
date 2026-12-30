@@ -14,6 +14,8 @@ from .registry import register_selector
 class Fixed(ModelSelector):
     """Always the same model (defaults to the first one)."""
 
+    learns = False
+
     def __init__(self, models: Sequence[str], model: Optional[str] = None) -> None:
         super().__init__(models)
         self.model = model or self.models[0]
@@ -30,6 +32,8 @@ class Fixed(ModelSelector):
 
 @register_selector("round_robin")
 class RoundRobin(ModelSelector):
+    learns = False
+
     def __init__(self, models: Sequence[str]) -> None:
         super().__init__(models)
         self._i = 0
@@ -48,6 +52,8 @@ class RoundRobin(ModelSelector):
 @register_selector("random")
 class Random(ModelSelector):
     """Random mixing; ``weights`` gives the share of each model."""
+
+    learns = False
 
     def __init__(self, models: Sequence[str], weights: Optional[Sequence[float]] = None, seed: int = 0) -> None:
         super().__init__(models)
@@ -72,8 +78,13 @@ class Random(ModelSelector):
 class CallableSelector(ModelSelector):
     """Wrap plain functions: ``select_fn(ctx) -> model`` and optional ``update_fn(ctx, model, reward)``.
 
-    The quickest way to plug in an existing router without subclassing.
+    The quickest way to plug in an existing router without subclassing.  The
+    wrapped policy keeps its own state outside ORACLE, so the router treats it
+    as a single policy state (``learns = False``); subclass
+    :class:`ModelSelector` to get one state per task type.
     """
+
+    learns = False
 
     def __init__(
         self,
