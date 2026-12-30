@@ -37,8 +37,8 @@ router:
   max_verify_concurrency: 8
 
 verification:
-  verifiers:
-    - name: two_level
+  verifiers:                 # empty (the default): no verifier, the router learns from reported scores only
+    - name: two_level        # listing a two_level verifier (or `--judge model=url`) switches the two-level verifier on
       type: two_level        # two_level | reported | command | http | graded_judge | llm_judge | python
       options:               # constructor arguments of the verifier class; for two_level:
         url: http://host:8003/v1     # the judge's OpenAI-compatible base URL

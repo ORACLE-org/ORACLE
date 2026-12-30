@@ -155,17 +155,26 @@ class Oracle:
         if self.scheduler is not None:
             self.scheduler.update(program_id, ctx_len)
 
-    def record_exchange(self, program_id: str, messages: Optional[List[Any]] = None, final: Optional[str] = None, max_chars: int = 200_000) -> None:
+    def record_exchange(self, program_id: str, messages: Optional[List[Any]] = None, final: Optional[str] = None, max_chars: int = 200_000, begin: bool = False) -> None:
         """Keep what the proxy saw of the program as evidence for verifiers that judge the run itself.
 
         ``messages`` is the chat transcript of the program's latest request (it
-        already contains every earlier turn) and ``final`` the text of the latest
-        response.  Only the latest of each is kept, so the memory held per active
-        program is one context window.
+        already contains every earlier turn) and ``final`` the text of the
+        response to that request.  Only the latest of each is kept, so the
+        memory held per active program is one context window.
+
+        The response on record always belongs to the request on record.  A new
+        request (``begin=True``, or a call that carries ``messages``) drops the
+        response to the request before it, so a request that gets no answer
+        leaves no output behind: the verifier then sees a run without a final
+        output, never the output of an earlier turn.  A call with ``messages``
+        and ``final`` replaces both at once.
         """
         b = self.router.lookup(program_id)
         if b is None:
             return
+        if begin or messages is not None:
+            b.evidence.pop("final", None)
         if messages is not None:
             b.evidence["trajectory"] = messages
         if final is not None:

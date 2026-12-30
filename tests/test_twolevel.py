@@ -1,6 +1,7 @@
 """The two-level verifier: the free runtime rule, the graded LLM judge, and the evidence the proxy collects for it."""
 import json
 import math
+from pathlib import Path
 
 import httpx
 import pytest
@@ -8,7 +9,7 @@ from fastapi import FastAPI, Request
 from fastapi.responses import JSONResponse, StreamingResponse
 
 from oracle import DISC, Oracle, ProgramOutcome, Router
-from oracle.config import ModelConfig, OracleConfig, ServerConfig, build
+from oracle.config import ModelConfig, OracleConfig, ServerConfig, VerifierConfig, build
 from oracle.server import create_app
 from oracle.verification import CallableVerifier, GradedLLMJudge, RuntimeRule, TwoLevelVerifier
 from oracle.verification.twolevel import cap, fit_steps, split_messages
@@ -163,11 +164,15 @@ def test_router_feeds_the_first_request_and_the_wall_time_to_the_verifier(run):
 
 # --- evidence collected by the proxy ----------------------------------------------
 def _backend() -> FastAPI:
+    """A stand-in model server.  The content of the last message scripts an abnormal reply."""
     app = FastAPI()
 
     @app.post("/v1/chat/completions")
     async def chat(req: Request):
         p = await req.json()
+        mode = (p.get("messages") or [{}])[-1].get("content")
+        if mode == "[backend down]":
+            return JSONResponse({"error": "backend down"}, status_code=500)
         if p.get("stream"):
             async def gen():
                 yield b'data: {"choices":[{"delta":{"content":"The fix "}}]}\n\ndata: {"choices":[{"delta":{"content":"is in."}}]}\n\n'
@@ -175,9 +180,21 @@ def _backend() -> FastAPI:
                 yield b'data: {"choices":[],"usage":{"prompt_tokens":3,"completion_tokens":7}}\n\ndata: [DONE]\n\n'
 
             return StreamingResponse(gen(), media_type="text/event-stream")
+        if mode == "[no choices]":
+            return JSONResponse({"choices": []})
+        if mode == "[no choices key]":
+            return JSONResponse({"usage": {"prompt_tokens": 3, "completion_tokens": 0}})
         return JSONResponse({"choices": [{"message": {"role": "assistant", "content": "", "tool_calls": [{"function": {"name": "bash", "arguments": "{\"cmd\": \"pytest\"}"}}]}}], "usage": {"prompt_tokens": 3, "completion_tokens": 5}})
 
     return app
+
+
+class _Cut(httpx.AsyncByteStream):
+    """A response stream that breaks off after its first chunk."""
+
+    async def __aiter__(self):
+        yield b'data: {"choices":[{"delta":{"content":"The fix "}}]}\n\n'
+        raise httpx.ReadError("connection lost")
 
 
 class _Mux(httpx.AsyncBaseTransport):
@@ -185,6 +202,8 @@ class _Mux(httpx.AsyncBaseTransport):
         self.t = {host: httpx.ASGITransport(app=a) for host, a in apps.items()}
 
     async def handle_async_request(self, request):
+        if b"[stream breaks]" in request.content:
+            return httpx.Response(200, headers={"content-type": "text/event-stream"}, stream=_Cut())
         return await self.t[request.url.host].handle_async_request(request)
 
 
@@ -227,6 +246,90 @@ def test_proxy_collects_the_evidence_the_judge_reads(run):
     run(go())
 
 
+@pytest.mark.parametrize("empty", ["[no choices]", "[no choices key]"])
+def test_last_response_without_output_is_not_graded_on_an_earlier_turn(run, empty):
+    """The program's last response carries no output: the verifier must not see the tool call of the turn before."""
+    app, o, judged = _proxy()
+    first = [{"role": "user", "content": "fix the test"}]
+    last = first + [{"role": "assistant", "content": "running"}, {"role": "tool", "content": empty}]
+
+    async def go():
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://t") as c, app.router.lifespan_context(app):
+            await c.post("/v1/chat/completions", json={"messages": first, "program_id": "p"})
+            assert o.lookup("p").evidence["final"] == 'bash({"cmd": "pytest"})'  # the first turn answered with a tool call
+            r = await c.post("/v1/chat/completions", json={"messages": last, "program_id": "p", "program_done": True})
+            assert r.status_code == 200 and not r.json().get("choices")
+            await o.router.feedback.drain()
+            fb = o.router.feedback.state()
+            assert judged == [], f"the judge was shown {judged[0].get('final')!r}, the output of the turn before"
+            assert o.router.finished["p"].score == 0.0 and fb["verifier_details"]["two_level"]["rule_rejected"]["no_output"] == 1
+            assert fb["completed"] == 1 and fb["failed"] == 0 and o.lookup("p") is None  # credited once, slot released
+            assert (await c.post("/programs/p/complete", json={})).status_code == 404 and o.router.feedback.state()["completed"] == 1
+
+    run(go())
+
+
+def test_backend_failure_on_the_last_request_is_not_a_quality_label(run):
+    """An error status or a broken stream on the last request: no stale output is graded, and the failure itself is not scored."""
+    app, o, judged = _proxy()
+    first = [{"role": "user", "content": "fix the test"}]
+
+    def last(mark):
+        return first + [{"role": "assistant", "content": "running"}, {"role": "tool", "content": mark}]
+
+    async def go():
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://t") as c, app.router.lifespan_context(app):
+            for pid, stream in (("e1", False), ("e2", True)):  # the backend answers 500
+                await c.post("/v1/chat/completions", json={"messages": first, "program_id": pid})
+                r = await c.post("/v1/chat/completions", json={"messages": last("[backend down]"), "program_id": pid, "program_done": True, "stream": stream})
+                assert r.status_code == 500 and r.json() == {"error": "backend down"}  # the error reaches the client unchanged
+                assert o.lookup(pid) is None and pid not in o.scheduler.where and pid not in o.router.finished  # slot released, nothing to verify
+            await c.post("/v1/chat/completions", json={"messages": first, "program_id": "e3"})  # the stream breaks off
+            with pytest.raises(httpx.ReadError):
+                await c.post("/v1/chat/completions", json={"messages": last("[stream breaks]"), "program_id": "e3", "program_done": True, "stream": True})
+            assert o.lookup("e3") is None and "e3" not in o.scheduler.where and "e3" not in o.router.finished
+            await o.router.feedback.drain()
+            fb = o.router.feedback.state()
+            assert judged == [] and fb["completed"] == 0 and fb["failed"] == 0 and fb["verifier_details"]["two_level"]["rule_rejected"] == {"limit": 0, "no_output": 0}
+            # the harness's own score or evidence still counts when the backend fails
+            await c.post("/v1/chat/completions", json={"messages": first, "program_id": "e4"})
+            await c.post("/v1/chat/completions", json={"messages": last("[backend down]"), "program_id": "e4", "program_done": True, "program_success": 1.0})
+            await c.post("/v1/chat/completions", json={"messages": first, "program_id": "e5"})
+            await c.post("/v1/chat/completions", json={"messages": last("[backend down]"), "program_id": "e5", "program_done": True, "program_payload": {"final": "my own answer"}})
+            await o.router.feedback.drain()
+            assert o.router.finished["e4"].score == 1.0 and o.router.finished["e5"].score == 0.8 and [j["final"] for j in judged] == ["my own answer"]
+            # a failed request in the middle of a program leaves no output behind for a later completion
+            await c.post("/v1/chat/completions", json={"messages": first, "program_id": "e6"})
+            await c.post("/v1/chat/completions", json={"messages": last("[backend down]"), "program_id": "e6"})
+            assert o.lookup("e6").evidence == {"trajectory": last("[backend down]")}
+            await c.post("/programs/e6/complete", json={})
+            await o.router.feedback.drain()
+            assert o.router.finished["e6"].score == 0.0 and len(judged) == 1  # no output: level 1, no judge call
+
+    run(go())
+
+
+def test_evidence_of_one_exchange_stays_together(run):
+    """The response on record belongs to the request on record; a tool-only last response is still judged."""
+    app, o, judged = _proxy()
+    a, b = [{"role": "user", "content": "first"}], [{"role": "user", "content": "first"}, {"role": "user", "content": "second"}]
+
+    async def go():
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://t") as c, app.router.lifespan_context(app):
+            await c.post("/v1/chat/completions", json={"messages": a, "program_id": "p"})
+            o.record_exchange("p", messages=b, begin=True)  # a second request starts ...
+            assert o.lookup("p").evidence == {"trajectory": b}
+            o.record_exchange("p", messages=a, final="answer to the first")  # ... while an earlier one finishes: its own pair is stored
+            assert o.lookup("p").evidence == {"trajectory": a, "final": "answer to the first"}
+            o.record_exchange("p", messages=b, final="answer to the second")
+            assert o.lookup("p").evidence == {"trajectory": b, "final": "answer to the second"}
+            await c.post("/v1/chat/completions", json={"messages": a, "program_id": "t", "program_done": True})  # one request, answered with a tool call only
+            await o.router.feedback.drain()
+            assert o.router.finished["t"].score == 0.8 and judged[-1]["final"] == 'bash({"cmd": "pytest"})' and judged[-1]["trajectory"] == a
+
+    run(go())
+
+
 def test_proxy_evidence_capture_can_be_switched_off(run):
     app, o, judged = _proxy(capture=False)
 
@@ -252,3 +355,29 @@ def test_config_builds_the_two_level_verifier():
     assert o.router.bind("p", "anything").verifier == "two_level" and o.router.task_adaptive
     with pytest.raises(ValueError, match="url"):
         build(OracleConfig.from_dict({"models": [{"name": "s", "url": "http://x/v1"}], "verification": {"verifiers": [{"name": "v", "type": "two_level"}]}}))
+
+
+@pytest.mark.parametrize("name", ["full", "router_only", "scheduler_only", "task_specific_verifiers", "llm_selector"])
+def test_example_configs_build_with_and_without_a_judge(run, monkeypatch, name):
+    """The two-level verifier is on only when a judge is configured; without one the router learns from reported scores."""
+    monkeypatch.setenv("API_KEY", "test")
+    path = Path(__file__).resolve().parent.parent / "examples" / "configs" / f"{name}.yaml"
+    assert build(OracleConfig.load(path)) is not None  # as shipped
+    bare = OracleConfig.load(path)
+    bare.verification.verifiers = []  # no judge, no verifier
+    judged = OracleConfig.load(path)  # a judge added the way `oracle serve --judge model=url` adds it
+    judged.verification.verifiers = [VerifierConfig(name="two_level", type="two_level", options={"url": "http://judge/v1", "model": "judge"})] + [v for v in judged.verification.verifiers if v.name != "two_level"]
+    o, j = build(bare), build(judged)
+    assert isinstance(j.router.verifiers["two_level"], TwoLevelVerifier) and j.router.verifiers["two_level"].prefer_reported
+    if o.router is None:  # scheduler only: nothing learns
+        return
+    assert o.router.verifiers == {} and o.router.bind("p", "anything").verifier == "reported"
+
+    async def go():
+        assert await o.router.complete("p", ProgramOutcome("p", success=0.0)) is not None  # a reported score, 0 included, is learned from
+        o.router.bind("q", "anything")
+        assert math.isnan(await o.router.complete("q", ProgramOutcome("q", payload={"final": "an answer"})))  # no score, no verifier: not learned from
+        fb = o.router.feedback.state()
+        assert fb["completed"] == 1 and fb["failed"] == 1
+
+    run(go())

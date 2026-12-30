@@ -15,8 +15,8 @@ for the id, in a header.
 | field | meaning |
 |---|---|
 | `program_id` (or header `X-Program-ID` / `X-Session-ID`) | the program this request belongs to. Missing, empty or `null`: `"default"` (one shared, never-ending program: always send an id). |
-| `program_done: true` | this is the program's last request: release the slot after the response, run the verifier |
-| `program_success: 0..1` | the harness's own score (used by `reported` verifiers, and by the two-level verifier in place of rule and judge) |
+| `program_done: true` | this is the program's last request: release the slot after the response, run the verifier. If the backend fails this request (error status, broken stream), the slot is released and the program gets no feedback, unless the request carries `program_success` or `program_payload`. |
+| `program_success: 0..1` | the harness's own score (used by `reported` verifiers, and by the two-level verifier in place of rule and judge; `0` counts as a reported score too) |
 | `program_payload: {...}` | data for the verifier (`status`, `timed_out`, a container id, a final state, ...); overrides what the proxy collected |
 | `program_metadata: {...}` | anything for the task typer / selector (`task_type`, user, budget) |
 | `force_model: name` | bypass the selector for this program's first request (still scheduled and verified); later requests keep the binding |
@@ -33,6 +33,13 @@ its latest response (content and tool calls, also when streamed). At completion 
 to the verifier as `trajectory` and `final`, next to the first request and the program's wall
 time. A client therefore only has to mark the end of the program. `server.capture_evidence: false`
 switches this off; the harness must then report the evidence in `program_payload`.
+
+The response on record always belongs to the request on record: a new request drops the response
+to the one before it. If the last request returns no output, the verifier sees a run without a
+final output (the two-level rule scores it 0 without a judge call), never the tool call or answer
+of an earlier turn. A request the backend fails leaves no output either, and it is not scored as
+the model's work: see `program_done` above. Without a configured verifier none of this is used;
+the router then learns from `program_success` alone.
 
 A body that is not a JSON object, a `program_success` outside [0, 1], a `program_metadata` or
 `program_payload` that is not an object, or an unknown `force_model` is answered with `400` and a

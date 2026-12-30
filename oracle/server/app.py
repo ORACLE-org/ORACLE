@@ -131,21 +131,35 @@ def create_app(oracle: Oracle, models: List[ModelConfig], server: Optional[Serve
         done, success, extra_payload = f["done"], f["success"], f["payload"]
 
         capture = server.capture_evidence
-        if capture and isinstance(payload.get("messages"), list):
-            oracle.record_exchange(pid, messages=payload["messages"])
+        messages = payload["messages"] if capture and isinstance(payload.get("messages"), list) else None
+        if capture:  # a new exchange: the response to the one before is no longer the program's latest output
+            oracle.record_exchange(pid, messages=messages, begin=True)
 
         async def on_usage(pt: int, ct: int) -> None:
             cost = (pt * m.price_in + ct * m.price_out) / 1e6
             oracle.observe_request(pid, pt, ct, cost)
 
         async def on_output(text: str) -> None:
-            oracle.record_exchange(pid, final=text)
+            oracle.record_exchange(pid, messages=messages, final=text)  # this exchange's transcript and response, together
+
+        def outcome() -> ProgramOutcome:
+            return ProgramOutcome(program_id=pid, success=success, payload=dict(extra_payload))
 
         async def on_done() -> None:
             if done:
-                oracle.complete(pid, ProgramOutcome(program_id=pid, success=success, payload=dict(extra_payload)))
+                oracle.complete(pid, outcome())
 
-        return await forward(request.app.state.client, m.url.rstrip("/"), path, fwd, headers, on_usage, on_done, on_output if capture else None)
+        async def on_failed() -> None:
+            """The backend did not answer (error status, broken stream).  That is no evidence about the model's work."""
+            if not done:
+                return
+            if success is not None or extra_payload:  # the harness's own score or evidence still counts
+                oracle.complete(pid, outcome())
+            else:  # free the slot, give no feedback: a transport failure is not a quality label
+                logger.warning("program %s: the backend did not answer its last request; released without feedback", pid)
+                oracle.release(pid)
+
+        return await forward(request.app.state.client, m.url.rstrip("/"), path, fwd, headers, on_usage, on_done, on_output if capture else None, on_failed)
 
     @app.post("/v1/chat/completions")
     async def chat_completions(request: Request):

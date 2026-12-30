@@ -106,10 +106,17 @@ def _error_body(text: bytes) -> Any:
         return {"error": text.decode(errors="replace")}
 
 
-async def forward(client: httpx.AsyncClient, url: str, path: str, payload: Dict[str, Any], headers: Dict[str, str], on_usage: UsageCallback, on_done: Optional[Callable[[], Awaitable[None]]] = None, on_output: Optional[OutputCallback] = None):
+async def forward(client: httpx.AsyncClient, url: str, path: str, payload: Dict[str, Any], headers: Dict[str, str], on_usage: UsageCallback, on_done: Optional[Callable[[], Awaitable[None]]] = None, on_output: Optional[OutputCallback] = None, on_failed: Optional[Callable[[], Awaitable[None]]] = None):
     """Send ``payload`` to ``url + path``.  Calls ``on_usage`` once the usage is known,
     ``on_output`` with the response's text, and ``on_done`` when the response has
-    fully left (streaming: after the last chunk)."""
+    fully left (streaming: after the last chunk).
+
+    ``on_failed`` is called in place of ``on_output`` and ``on_done`` when the
+    backend did not answer the request: an error status, or a stream that broke
+    off (the backend or the client went away).  Such a request says nothing
+    about the model's work.  Without ``on_failed`` those cases end in
+    ``on_done`` as well.  A connection error raises 502 and calls neither.
+    """
     stream = bool(payload.get("stream"))
     if stream:
         so = dict(payload.get("stream_options") or {})
@@ -132,7 +139,9 @@ async def forward(client: httpx.AsyncClient, url: str, path: str, payload: Dict[
                 out = response_text(body)
                 if out is not None:
                     await on_output(out[:MAX_OUTPUT_CHARS])
-        if on_done is not None:
+        if r.status_code != 200 and on_failed is not None:
+            await on_failed()
+        elif on_done is not None:
             await on_done()
         return JSONResponse(body, status_code=r.status_code)
 
@@ -144,7 +153,9 @@ async def forward(client: httpx.AsyncClient, url: str, path: str, payload: Dict[
     if resp.status_code != 200:
         text = await resp.aread()
         await resp.aclose()
-        if on_done is not None:
+        if on_failed is not None:
+            await on_failed()
+        elif on_done is not None:
             await on_done()
         return JSONResponse(_error_body(text), status_code=resp.status_code)
 
@@ -152,6 +163,7 @@ async def forward(client: httpx.AsyncClient, url: str, path: str, payload: Dict[
         usage: Optional[Tuple[int, int]] = None
         out = _StreamText() if on_output is not None else None
         buf = b""
+        whole = False  # the stream ran to its end; False if the backend or the client broke it off
         try:
             async for chunk in resp.aiter_bytes():
                 yield chunk
@@ -169,13 +181,17 @@ async def forward(client: httpx.AsyncClient, url: str, path: str, payload: Dict[
                             usage = u
                         if out is not None:
                             out.add(obj)
+            whole = True
         finally:
             await resp.aclose()
             if usage:
                 await on_usage(*usage)
-            if out is not None and on_output is not None:
-                await on_output(out.text())
-            if on_done is not None:
-                await on_done()
+            if whole or on_failed is None:
+                if out is not None and on_output is not None:
+                    await on_output(out.text())
+                if on_done is not None:
+                    await on_done()
+            else:  # a partial response is not the program's output
+                await on_failed()
 
     return StreamingResponse(gen(), media_type="text/event-stream", headers={"Cache-Control": "no-cache"})

@@ -83,14 +83,31 @@ client.chat.completions.create(model="auto", messages=messages,
 ```
 
 That is all the harness has to do. The proxy keeps the program's transcript and final response,
-and after the last request the two-level verifier scores the run: programs that hit the time
-limit or returned nothing score 0 for free, and the judge rates the rest from 0 to 9.
+and because a judge is configured (`--judge`), the two-level verifier scores the run after the
+last request: programs that hit the time limit or returned nothing score 0 for free, and the
+judge rates the rest from 0 to 9.
 
 If your harness grades tasks itself, pass `program_success` and that score is used instead. The
 outcome can also be posted later:
 `POST /programs/{id}/complete {"success": 1.0, "cost": 0.12, "payload": {...}}`.
 Task-specific checkers (a test command, an HTTP service, a Python function) plug in as verifiers
 too, see [verification](docs/verification.md).
+
+### What is on by default, and upgrading from v0.1
+
+| | v0.2 behaviour | To change it |
+|---|---|---|
+| **Policy state** | A selector that learns keeps one policy state per task type. This is on by default. | `--task-blind` or `router.task_adaptive: false` restores one shared policy, as in v0.1. |
+| **Verifier** | No verifier is on by default. Without one the router learns only from scores the harness reports (`program_success`, or `success` on `/complete`), and a program that ends without a score is not learned from. The two-level verifier is switched on by configuring a judge: `--judge MODEL=URL`, or a `two_level` verifier in the YAML. | Leave the judge out to keep learning from reported scores only. |
+| **Reported scores with a judge** | `prefer_reported` is true by default: a `program_success` sent by the harness is the score, and neither the rule nor the judge runs. That includes `program_success: 0`. | `prefer_reported: false` in the verifier's options always uses rule and judge. |
+| **Evidence** | The proxy keeps, per running program, the transcript of its latest request and the response to that request, and hands both to the verifier. | `server.capture_evidence: false` keeps nothing. The caller must then send the evidence in `program_payload` (`trajectory`, `final`), or a score. |
+
+The caller must also supply the evidence, or a score, when it uses `Router` without the proxy, and
+when a program is completed although its last request got no answer. If the backend fails the
+last request (an error status or a stream that breaks off), the proxy releases the program without
+feedback, unless that request carried `program_success` or `program_payload`: a failed call says
+nothing about the model's work. More in [verification](docs/verification.md#evidence) and the
+[server API](docs/server.md#evidence-for-the-verifier).
 
 No GPUs at hand? `oracle demo` runs a synthetic workload through several selectors, each with a
 single policy state and with task-adaptive policy learning.
@@ -129,8 +146,10 @@ disc.release("task-17", peak_tokens=31_000)           # frees the reservation, l
 Or `oracle serve --router none`, or drop DISC into an existing stack:
 [ThunderAgent](docs/integrations.md#thunderagent) (`install(ta_router, disc)`),
 any OpenAI-compatible ASGI server such as SGLang or vLLM ([`DISCMiddleware`](docs/integrations.md#sglang--vllm--any-asgi-server)),
-or a [LiteLLM](docs/integrations.md#litellm) router. `OutcomeReporter` posts verified task outcomes to
-[vLLM Semantic Router](docs/integrations.md#vllm-semantic-router).
+or a [LiteLLM](docs/integrations.md#litellm) router. `OutcomeReporter` sends the verdict on each finished task to
+[vLLM Semantic Router](docs/integrations.md#vllm-semantic-router). That router takes a category
+(`good_fit` or `underpowered`), so the adapter cuts the score at a threshold for it, while ORACLE's
+own learner keeps the continuous reward.
 
 **Both**: `Oracle(router, disc)` or `oracle serve --config examples/configs/full.yaml`.
 

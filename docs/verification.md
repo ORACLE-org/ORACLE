@@ -33,6 +33,10 @@ verification:
 
 or `oracle serve ... --judge judge=http://localhost:8003/v1 --time-limit 900`.
 
+The two-level verifier is not on by default: it runs once a judge is configured in one of these
+three ways. Without any verifier the router learns only from the scores the harness reports
+(`program_success`, `success`), and a program that ends without a score is not learned from.
+
 The paper's judge is Devstral-Small-2-24B, served under the name `judge`:
 
 ```bash
@@ -90,10 +94,26 @@ Evidence comes from `ProgramOutcome.payload`:
 | `status`, `timed_out`, `steps` | how the run ended, for the rule and the judge |
 | `extra` | optional `{title: text}` sections shown to the judge (a final database state, a diff) |
 
+<a id="evidence"></a>
 Behind `oracle serve` you do not assemble any of this. The proxy keeps the transcript of each
-program's latest request and the text of its latest response, and hands them to the verifier
-as `trajectory` and `final` (`server.capture_evidence`). Anything your harness puts in
-`program_payload` takes precedence.
+program's latest request and the text of the response to that request, and hands them to the
+verifier as `trajectory` and `final` (`server.capture_evidence`, on by default). Anything your
+harness puts in `program_payload` takes precedence.
+
+The two always belong to the same request. A request that gets no output (an empty reply, a
+backend error, a stream that breaks off) leaves no `final` behind, so the verifier never grades
+the output of an earlier turn in its place. What happens then:
+
+* The backend answers the program's last request with a reply that has no output: the run has no
+  final output, the rule scores it 0 and the judge is not called.
+* The backend fails the program's last request (error status, broken stream): the program is
+  released without feedback. A transport failure is not a verdict on the model. If that request
+  carried `program_success` or `program_payload`, the program is verified with those.
+* A program that is completed later through `/programs/{id}/complete` should send its own
+  `payload.final` (or a `success`) if its last request failed.
+
+The caller must supply the evidence itself in three cases: `server.capture_evidence: false`,
+`Router` used without the proxy, and a completion after a failed last request.
 
 With `Router` alone, pass the evidence in the outcome:
 
@@ -107,7 +127,9 @@ A program that reports nothing is scored 0 by the rule ("no output") and a warni
 
 `TwoLevelVerifier(..., prefer_reported=True)` (the default) uses `outcome.success` when the
 harness reports one, for example from a benchmark's official checker, and falls back to rule
-and judge otherwise. `prefer_reported=False` always uses rule and judge.
+and judge otherwise. A reported score bypasses both levels whatever its value: `program_success: 0`
+is taken as a failure without a rule check or a judge call. `prefer_reported=False` always uses
+rule and judge.
 
 `verifier.describe()` (and `feedback.verifier_details` in `/state`) reports how many programs
 were scored by the harness, rejected by the rule (by reason) and judged, and the mean judge score.

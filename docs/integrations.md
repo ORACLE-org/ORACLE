@@ -83,6 +83,9 @@ post.status          # posted, duplicate, no_verdict, rejected or unreachable
 * **Verdict.** A score at or above `threshold` is `good_fit`, a lower one (and every run the runtime
   rule rejects) is `underpowered`. The router counts each outcome as one whatever its `score`, so the
   graded rating matters only through the threshold; choose it on graded runs of your own.
+* **Reward and verdict stay apart.** The category is what the external router receives. ORACLE's own
+  learner, if you run one, still gets the continuous reward (graded score and cost); the adapter
+  does not feed the category back into it.
   `overprovisioned` is never sent, because one run cannot show that a cheaper model would have been
   enough, and `failed` is left to the router, which sees backend errors itself.
 * **No verdict, no post.** If the judge fails, nothing is sent.
